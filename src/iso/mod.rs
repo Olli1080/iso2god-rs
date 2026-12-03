@@ -146,6 +146,36 @@ mod tests {
     }
 
     #[test]
+    fn entries_after_a_zero_size_file_are_read() {
+        // retail layout seen on a real disc: the tree's first entry is an empty file, the
+        // executable hangs off its right subtree. Both must be found, and the trim must
+        // reach the end of the executable's data.
+        let mut img = build_image(33, 0, 0);
+        let table = 33 * SECTOR_SIZE as usize;
+        img[table + 2..table + 4].copy_from_slice(&4_u16.to_le_bytes()); // right subtree at 16 bytes
+        img[table + 14] = b'e'; // name "e", size 0
+        let second = table + 16;
+        img[second..second + 4].fill(0);
+        img[second + 4..second + 8].copy_from_slice(&40_u32.to_le_bytes());
+        img[second + 8..second + 12].copy_from_slice(&100_u32.to_le_bytes());
+        img[second + 12] = 0x20;
+        img[second + 13] = 11;
+        img[second + 14..second + 25].copy_from_slice(b"default.xex");
+        img.resize(42 * SECTOR_SIZE as usize, 0);
+
+        let mut iso = IsoReader::read(Cursor::new(img)).unwrap();
+        let names: Vec<&str> = iso
+            .directory_table
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["e", "default.xex"]);
+        assert_eq!(iso.get_max_used_prefix_size(), 40 * SECTOR_SIZE + 100);
+        assert!(iso.get_entry(&"\\default.xex".into()).unwrap().is_some());
+    }
+
+    #[test]
     fn trim_is_governed_by_file_extents_when_tables_come_first() {
         // the common retail layout: table before the data. The last file
         // extent decides the size, exactly as before.

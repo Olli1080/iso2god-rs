@@ -1,12 +1,16 @@
 use byteorder::{LE, ReadBytesExt};
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
 use bitflags::bitflags;
 
-use anyhow::Error;
+use anyhow::{Error, bail};
 
 use super::*;
+
+/// Guards against directory entries that point back at an ancestor table.
+const MAX_DIRECTORY_DEPTH: u32 = 64;
 
 pub struct DirectoryTable {
     pub sector: u32,
@@ -50,23 +54,62 @@ impl DirectoryTable {
         )
     }
 
+    /// A directory table is a binary tree: every entry holds the offsets (in 4-byte units from the start of the
+    /// table) of its left and right subtrees, 0 meaning none. The tree is walked from the entry at offset 0.
+    /// Reading the table front to back instead would see unused slots and stale entries, and treating a
+    /// zero-size file (common on retail discs) as the end of the table would skip every entry after it.
     fn read<R: Read + Seek>(
         reader: &mut R,
         volume: &VolumeDescriptor,
         sector: u32,
         size: u32,
     ) -> Result<DirectoryTable, Error> {
+        Self::read_at_depth(reader, volume, sector, size, 0)
+    }
+
+    fn read_at_depth<R: Read + Seek>(
+        reader: &mut R,
+        volume: &VolumeDescriptor,
+        sector: u32,
+        size: u32,
+        depth: u32,
+    ) -> Result<DirectoryTable, Error> {
+        if depth > MAX_DIRECTORY_DEPTH {
+            bail!("directory tree deeper than {MAX_DIRECTORY_DEPTH} levels");
+        }
+
+        let mut table = vec![0_u8; size as usize];
+        reader.seek(SeekFrom::Start(
+            (sector as u64) * volume.sector_size + volume.root_offset,
+        ))?;
+        reader.read_exact(&mut table)?;
+
         let mut entries = Vec::<DirectoryEntry>::new();
+        let mut visited = HashSet::<usize>::new();
+        let mut pending = vec![0_usize];
 
-        let sector_count = size.div_ceil(SECTOR_SIZE as u32);
-        for sector_index in 0..sector_count {
-            let sector_position =
-                ((sector + sector_index) as u64) * volume.sector_size + volume.root_offset;
-            reader.seek(SeekFrom::Start(sector_position))?;
-
-            while let Some(entry) = DirectoryEntry::read(reader, volume)? {
-                entries.push(entry);
+        while let Some(offset) = pending.pop() {
+            if !visited.insert(offset) {
+                continue;
             }
+            let Some(mut entry) = DirectoryEntry::parse(&table, offset)? else {
+                continue;
+            };
+            if entry.is_directory() {
+                entry.subdirectory = Some(Self::read_at_depth(
+                    reader,
+                    volume,
+                    entry.sector,
+                    entry.size,
+                    depth + 1,
+                )?);
+            }
+            for subtree in [entry.subtree_right, entry.subtree_left] {
+                if subtree != 0 {
+                    pending.push(subtree as usize * 4);
+                }
+            }
+            entries.push(entry);
         }
 
         Ok(DirectoryTable {
@@ -84,45 +127,31 @@ impl DirectoryTable {
 }
 
 impl DirectoryEntry {
-    fn read<R: Read + Seek>(
-        reader: &mut R,
-        volume: &VolumeDescriptor,
-    ) -> Result<Option<DirectoryEntry>, Error> {
-        let subtree_left = reader.read_u16::<LE>()?;
-        let subtree_right = reader.read_u16::<LE>()?;
+    /// The entry at `offset` of a directory table, or None for an unused slot (0xff padding) or an
+    /// offset outside the table. The subdirectory is not read here.
+    fn parse(table: &[u8], offset: usize) -> Result<Option<DirectoryEntry>, Error> {
+        const HEADER: usize = 14;
+        if offset + HEADER > table.len() {
+            return Ok(None);
+        }
+        let mut header = &table[offset..offset + HEADER];
 
-        if subtree_left == 0xffff || subtree_right == 0xffff {
+        let subtree_left = header.read_u16::<LE>()?;
+        let subtree_right = header.read_u16::<LE>()?;
+        if subtree_left == 0xffff && subtree_right == 0xffff {
             return Ok(None);
         }
 
-        let sector = reader.read_u32::<LE>()?;
-        let size = reader.read_u32::<LE>()?;
+        let sector = header.read_u32::<LE>()?;
+        let size = header.read_u32::<LE>()?;
+        let attributes = DirectoryEntryAttributes::from_bits_truncate(header.read_u8()?);
+        let name_length = header.read_u8()?;
 
-        // This entry is empty
-        if size == 0 {
-            return Ok(None);
+        let name_end = offset + HEADER + name_length as usize;
+        if name_length == 0 || name_end > table.len() {
+            bail!("malformed directory entry at table offset {offset:#x}");
         }
-
-        let attributes = DirectoryEntryAttributes::from_bits_truncate(reader.read_u8()?);
-
-        let name_length = reader.read_u8()?;
-
-        let mut name = vec![0_u8; name_length as usize];
-        reader.read_exact(&mut name)?;
-        let name = String::from_utf8_lossy(&name).into_owned();
-
-        let alignment_mismatch = ((4 - reader.stream_position()? % 4) % 4) as i64;
-        reader.seek(SeekFrom::Current(alignment_mismatch))?;
-
-        let is_directory = attributes.contains(DirectoryEntryAttributes::DIRECTORY);
-        let subdirectory = if is_directory {
-            let reader_position = reader.stream_position()?;
-            let subdir = DirectoryTable::read(reader, volume, sector, size)?;
-            reader.seek(SeekFrom::Start(reader_position))?;
-            Some(subdir)
-        } else {
-            None
-        };
+        let name = String::from_utf8_lossy(&table[offset + HEADER..name_end]).into_owned();
 
         Ok(Some(DirectoryEntry {
             subtree_left,
@@ -132,7 +161,7 @@ impl DirectoryEntry {
             attributes,
             name_length,
             name,
-            subdirectory,
+            subdirectory: None,
         }))
     }
 
