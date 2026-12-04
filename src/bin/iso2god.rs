@@ -48,6 +48,11 @@ struct Cli {
     /// Number of worker threads to use
     #[arg(long, short = 'j', value_name = "N", default_value_t = 1)]
     num_threads: usize,
+
+    /// Write the CON header and DEST_DIR/layout.json (hash chain, sizes, offsets) instead of
+    /// the part files, so that the part files can be built on the fly from the ISO
+    #[arg(long)]
+    layout: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, ValueEnum)]
@@ -122,6 +127,26 @@ fn main() -> Result<(), Error> {
 
     let file_layout = god::FileLayout::new(&args.dest_dir, &exe_info, content_type);
 
+    let game_title = args
+        .game_title
+        .clone()
+        .or(game_list::find_title_by_id(exe_info.title_id));
+
+    if args.layout {
+        return write_layout(
+            &args,
+            &source_iso,
+            source_iso_file_meta.len(),
+            data_size,
+            block_count,
+            part_count,
+            &file_layout,
+            &exe_info,
+            content_type,
+            game_title,
+        );
+    }
+
     println!("clearing data directory");
 
     ensure_empty_dir(&file_layout.data_dir_path()).context("error clearing data directory")?;
@@ -175,25 +200,52 @@ fn main() -> Result<(), Error> {
 
     println!("writing con header");
 
+    write_con_header(
+        &file_layout,
+        &exe_info,
+        content_type,
+        block_count,
+        part_count,
+        last_part_size,
+        &mht.digest(),
+        game_title,
+    )?;
+
+    println!("done");
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_con_header(
+    file_layout: &god::FileLayout,
+    exe_info: &iso2god::executable::TitleExecutionInfo,
+    content_type: ContentType,
+    block_count: u64,
+    part_count: u64,
+    last_part_size: u64,
+    mht_digest: &[u8; 20],
+    game_title: Option<String>,
+) -> Result<(), Error> {
     let mut con_header = god::ConHeaderBuilder::new()
-        .with_execution_info(&exe_info)
+        .with_execution_info(exe_info)
         .with_block_counts(block_count as u32, 0)
         .with_data_parts_info(
             part_count as u32,
             last_part_size + (part_count - 1) * god::BLOCK_SIZE * 0xa290,
         )
         .with_content_type(content_type)
-        .with_mht_hash(&mht.digest());
+        .with_mht_hash(mht_digest);
 
-    let game_title = args
-        .game_title
-        .or(game_list::find_title_by_id(exe_info.title_id));
     if let Some(game_title) = game_title {
         con_header = con_header.with_game_title(&game_title);
     }
 
     let con_header = con_header.finalize();
 
+    if let Some(parent) = file_layout.con_header_file_path().parent() {
+        fs::create_dir_all(parent).context("error creating the header's directory")?;
+    }
     let mut con_header_file = File::options()
         .write(true)
         .create(true)
@@ -204,9 +256,113 @@ fn main() -> Result<(), Error> {
     con_header_file
         .write_all(&con_header)
         .context("error writing con header file")?;
+    Ok(())
+}
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn relative(dest_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dest_dir)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The part files' contents without the part files: per part its master hash list (with the hash chain), file size
+/// and the range of the data volume it holds; the CON header is written as usual.
+#[allow(clippy::too_many_arguments)]
+fn write_layout(
+    args: &Cli,
+    source_iso: &iso::IsoReader<File>,
+    iso_size: u64,
+    data_size: u64,
+    block_count: u64,
+    part_count: u64,
+    file_layout: &god::FileLayout,
+    exe_info: &iso2god::executable::TitleExecutionInfo,
+    content_type: ContentType,
+    game_title: Option<String>,
+) -> Result<(), Error> {
+    let root_offset = source_iso.volume_descriptor.root_offset;
+    println!("hashing parts:  0/{part_count}");
+    let progress = AtomicUsize::new(0);
+
+    let mut parts = (0..part_count)
+        .into_par_iter()
+        .map(|part_index| {
+            let mut iso_data_volume = File::open(&args.source_iso)?;
+            iso_data_volume.seek(SeekFrom::Start(root_offset))?;
+            let layout = god::part_layout(iso_data_volume, part_index).context("error hashing part")?;
+            let cur = 1 + progress.fetch_add(1, Ordering::Relaxed);
+            println!("hashing parts: {cur:2}/{part_count}");
+            Ok::<_, anyhow::Error>(layout)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // The hash chain, as the conversion adds it: each part's list ends with the digest of the next one's.
+    for prev in (0..parts.len().saturating_sub(1)).rev() {
+        let next_digest = parts[prev + 1].master_hash_list.digest();
+        parts[prev].master_hash_list.add_hash(&next_digest);
+    }
+
+    let last_part_size = parts.last().map(|p| p.file_size).unwrap_or(0);
+    write_con_header(
+        file_layout,
+        exe_info,
+        content_type,
+        block_count,
+        part_count,
+        last_part_size,
+        &parts[0].master_hash_list.digest(),
+        game_title,
+    )?;
+
+    let mut json = String::from("{\n");
+    json += "  \"format\": 1,\n";
+    json += &format!("  \"title_id\": \"{:08X}\",\n", exe_info.title_id);
+    json += &format!("  \"root_offset\": {root_offset},\n");
+    json += &format!("  \"iso_size\": {iso_size},\n");
+    json += &format!("  \"data_size\": {data_size},\n");
+    json += &format!("  \"block_count\": {block_count},\n");
+    json += &format!(
+        "  \"header\": {},\n",
+        json_string(&relative(&args.dest_dir, &file_layout.con_header_file_path()))
+    );
+    json += "  \"parts\": [\n";
+    let mut volume_offset = 0u64;
+    for (index, part) in parts.iter().enumerate() {
+        json += &format!(
+            "    {{\"file\": {}, \"size\": {}, \"volume_offset\": {}, \"volume_bytes\": {}, \"mht\": \"{}\"}}{}\n",
+            json_string(&relative(&args.dest_dir, &file_layout.part_file_path(index as u64))),
+            part.file_size,
+            volume_offset,
+            part.volume_bytes,
+            hex(part.master_hash_list.bytes()),
+            if index + 1 < parts.len() { "," } else { "" }
+        );
+        volume_offset += god::BLOCKS_PER_PART * god::BLOCK_SIZE;
+    }
+    json += "  ]\n}\n";
+    fs::write(args.dest_dir.join("layout.json"), json).context("error writing layout.json")?;
     println!("done");
-
     Ok(())
 }
 

@@ -20,6 +20,52 @@ pub const BLOCK_SIZE: u64 = 0x1000;
 pub const SUBPARTS_PER_PART: u32 = 0xcb;
 pub const SUBPART_SIZE: u64 = BLOCK_SIZE * BLOCKS_PER_SUBPART;
 
+/// What `write_part` would write for one part, without writing it: the part's master hash list (before the hash
+/// chain is added), the part file's size and how many bytes of the data volume it holds. A server can then build the
+/// part file on the fly: the master hash list, then per subpart its hash list and the volume's bytes.
+pub struct PartLayout {
+    pub master_hash_list: HashList,
+    pub file_size: u64,
+    pub volume_bytes: u64,
+}
+
+pub fn part_layout<R: Read + Seek>(mut data_volume: R, part_index: u64) -> Result<PartLayout, Error> {
+    data_volume.seek_relative((part_index * BLOCKS_PER_PART * BLOCK_SIZE) as i64)?;
+
+    let mut layout = PartLayout {
+        master_hash_list: HashList::new(),
+        file_size: BLOCK_SIZE,
+        volume_bytes: 0,
+    };
+    let mut subpart_buf = Vec::with_capacity(SUBPART_SIZE as usize);
+
+    for _subpart_index in 0..SUBPARTS_PER_PART {
+        data_volume
+            .by_ref()
+            .take(SUBPART_SIZE)
+            .read_to_end(&mut subpart_buf)?;
+
+        if subpart_buf.is_empty() {
+            break;
+        }
+
+        let mut sub_hash_list = HashList::new();
+        for block in subpart_buf.chunks(BLOCK_SIZE as usize) {
+            sub_hash_list.add_block_hash(block);
+        }
+        layout.master_hash_list.add_block_hash(sub_hash_list.bytes());
+        layout.file_size += BLOCK_SIZE + subpart_buf.len() as u64;
+        layout.volume_bytes += subpart_buf.len() as u64;
+
+        if subpart_buf.len() < SUBPART_SIZE as usize {
+            break;
+        }
+        subpart_buf.clear();
+    }
+
+    Ok(layout)
+}
+
 pub fn write_part<R: Read + Seek, W: Write + Seek>(
     mut data_volume: R,
     part_index: u64,
